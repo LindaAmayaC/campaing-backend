@@ -11,6 +11,7 @@ const logger = require("./lib/logger");
 const metrics = require("./lib/metrics");
 const { sendOneEmail } = require("./lib/ses");
 const { createMxChecker, filterRecipients } = require("./lib/email");
+const { updateWithRetry } = require("./lib/deliveryRetry");
 const db = require("./lib/db");
 const { startSmsPoller } = require("./lib/smsPoller");
 
@@ -769,7 +770,19 @@ app.post("/apply-campaign/email", async (req, res) => {
     messageIds: [],
     validation: validationInfo,
   };
-  const trackRows = []; // filas para persistir (best-effort)
+
+  // Tracking (best-effort): la campaña se registra antes de enviar y cada
+  // correo se guarda apenas SES lo acepta. Si se guardara todo al final del
+  // lote, los avisos "Delivery" que SES manda a los pocos segundos no
+  // encontrarían la fila y se perderían (pasaba en campañas grandes).
+  await db.upsertCampaign(campaignId, campaignName);
+  const trackEmail = async (row) => {
+    try {
+      await db.insertMessages([row]);
+    } catch (e) {
+      logger.error("email.persist.failed", { error: e?.message });
+    }
+  };
 
   const jobs = recipients.map((rcp) =>
     emailLimit(async () => {
@@ -809,8 +822,9 @@ app.post("/apply-campaign/email", async (req, res) => {
         metrics.inc("email.sent");
         markSent(campaignId, dest);
         // MessageId de SES: clave para cruzar bounces/complaints/deliveries
-        // que llegan después por SNS.
-        trackRows.push({
+        // que llegan después por SNS. Se guarda YA (no al final del lote):
+        // SES avisa "Delivery" en segundos y la fila tiene que existir.
+        await trackEmail({
           campaignId,
           channel: "email",
           recipient: dest,
@@ -825,7 +839,7 @@ app.post("/apply-campaign/email", async (req, res) => {
         results.errors.push(`(${dest}) ${r.error || r.code || "Error SES"}`);
         metrics.inc("email.failed");
         logger.error("email.failed", { to: dest, code: r.code, error: r.error });
-        trackRows.push({
+        await trackEmail({
           campaignId,
           channel: "email",
           recipient: dest,
@@ -841,14 +855,6 @@ app.post("/apply-campaign/email", async (req, res) => {
   );
 
   await Promise.allSettled(jobs);
-
-  // Persistencia de tracking (best-effort, no bloquea la respuesta si falla).
-  try {
-    await db.upsertCampaign(campaignId, campaignName);
-    await db.insertMessages(trackRows);
-  } catch (e) {
-    logger.error("email.persist.failed", { error: e?.message });
-  }
 
   logger.info("email.batch.done", {
     campaignId,
@@ -1180,12 +1186,23 @@ app.post("/webhooks/ses", async (req, res) => {
     const { deliveryStatus, reason, terminal } = mapSesEvent(msg);
     if (!deliveryStatus) return;
 
-    await db.updateDeliveryByProviderId("email", messageId, {
-      deliveryStatus,
-      deliveryReason: reason,
-      setDeliveredAt: terminal,
-      providerRaw: { eventType: msg?.eventType || msg?.notificationType },
-    });
+    // Si el aviso llega antes de que la fila esté guardada (rowCount 0),
+    // se reintenta unos segundos después en vez de perderlo.
+    const { updated, attempts } = await updateWithRetry(() =>
+      db.updateDeliveryByProviderId("email", messageId, {
+        deliveryStatus,
+        deliveryReason: reason,
+        setDeliveredAt: terminal,
+        providerRaw: { eventType: msg?.eventType || msg?.notificationType },
+      }),
+    );
+    if (!updated && db.isEnabled()) {
+      logger.warn("ses.webhook.message_not_found", {
+        messageId,
+        deliveryStatus,
+        attempts,
+      });
+    }
   } catch (err) {
     logger.error("ses.webhook.process_failed", { error: err?.message });
   }
