@@ -10,6 +10,7 @@ const pLimit = require("p-limit").default;
 const logger = require("./lib/logger");
 const metrics = require("./lib/metrics");
 const { sendOneEmail } = require("./lib/ses");
+const { createMxChecker, filterRecipients } = require("./lib/email");
 const db = require("./lib/db");
 const { startSmsPoller } = require("./lib/smsPoller");
 
@@ -654,6 +655,30 @@ function normalizeRecipients(recipientsRaw, destinosRaw) {
   return [];
 }
 
+// Consulta DNS (¿el dominio recibe correo?) con caché por dominio.
+// Se puede apagar con EMAIL_MX_CHECK=false.
+const checkEmailDomain =
+  process.env.EMAIL_MX_CHECK === "false" ? null : createMxChecker();
+
+// POST /validate/emails
+// Vista previa para el frontend (paso 3): clasifica sin enviar nada.
+// Body: { recipients: [{email, name}] } o { emails: ["..."] }
+app.post("/validate/emails", async (req, res) => {
+  const recipients = normalizeRecipients(req.body?.recipients, req.body?.emails);
+  if (recipients.length === 0) {
+    return res
+      .status(400)
+      .json({ ok: false, error: "Debes mandar 'recipients' o 'emails'." });
+  }
+  const v = await filterRecipients(recipients, { checkDomain: checkEmailDomain });
+  res.json({
+    ok: true,
+    summary: v.summary,
+    corrected: v.corrected,
+    discarded: v.discarded,
+  });
+});
+
 app.post("/apply-campaign/email", async (req, res) => {
   if (!process.env.AWS_ACCESS_KEY_ID || !process.env.AWS_SECRET_ACCESS_KEY) {
     return res.status(500).json({
@@ -698,14 +723,34 @@ app.post("/apply-campaign/email", async (req, res) => {
 
   // Normalizar recipients: aceptamos el formato nuevo [{email, name}] y el
   // legacy ["email"]. Internamente trabajamos siempre con {email, name}.
-  const recipients = normalizeRecipients(recipientsRaw, destinos);
-  if (recipients.length === 0) {
+  const entrantes = normalizeRecipients(recipientsRaw, destinos);
+  if (entrantes.length === 0) {
     return res
       .status(400)
       .json({
         ok: false,
         error: "Debes mandar 'recipients' o 'destinos' con al menos un destino.",
       });
+  }
+
+  // Limpieza: corrige typos (gmial.com → gmail.com) y descarta correos
+  // ficticios, rotos, temporales o de dominios que no reciben correo.
+  const validation = await filterRecipients(entrantes, {
+    checkDomain: checkEmailDomain,
+  });
+  const recipients = validation.keep;
+  logger.info("email.validation", { campaignId, ...validation.summary });
+  const validationInfo = {
+    summary: validation.summary,
+    corrected: validation.corrected,
+    discarded: validation.discarded,
+  };
+  if (recipients.length === 0) {
+    return res.status(400).json({
+      ok: false,
+      error: "Ningún correo pasó la validación.",
+      validation: validationInfo,
+    });
   }
 
   logger.info("email.batch.start", {
@@ -719,8 +764,10 @@ app.post("/apply-campaign/email", async (req, res) => {
     sent: 0,
     duplicates: 0,
     rejected: 0,
+    discarded: validation.summary.discarded,
     errors: [],
     messageIds: [],
+    validation: validationInfo,
   };
   const trackRows = []; // filas para persistir (best-effort)
 
