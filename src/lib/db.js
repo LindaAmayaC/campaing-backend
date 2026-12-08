@@ -194,7 +194,13 @@ async function updateDeliveryByProviderId(channel, providerMessageId, patch) {
   try {
     const r = await pool.query(
       `UPDATE messages
-         SET delivery_status = COALESCE($3, delivery_status),
+         -- No retroceder: un 'sent' o 'delivered' que llega tarde (p. ej.
+         -- por un reintento) no pisa un estado más avanzado.
+         SET delivery_status = CASE
+               WHEN $3::text = 'sent' AND delivery_status IN ('delivered', 'read') THEN delivery_status
+               WHEN $3::text = 'delivered' AND delivery_status = 'read' THEN delivery_status
+               ELSE COALESCE($3::text, delivery_status)
+             END,
              delivery_reason = COALESCE($4, delivery_reason),
              delivered_at    = CASE WHEN $5 THEN now() ELSE delivered_at END,
              provider_raw    = COALESCE($6, provider_raw),

@@ -481,7 +481,19 @@ app.post("/apply-campaign/whatsapp", async (req, res) => {
   logger.info("wa.batch.start", { campaignId, batchSize: messages.length });
 
   const results = { ok: true, sent: 0, duplicates: 0, errors: [] };
-  const trackRows = []; // filas para persistir (best-effort)
+
+  // Tracking (best-effort): igual que en email, la campaña se registra antes
+  // y cada mensaje se guarda apenas Meta lo acepta. Si se guardara al final
+  // del lote, los estados sent/delivered/read que Meta manda en segundos no
+  // encontrarían la fila y se perderían.
+  await db.upsertCampaign(campaignId, campaignName);
+  const trackWa = async (row) => {
+    try {
+      await db.insertMessages([row]);
+    } catch (e) {
+      logger.error("wa.persist.failed", { error: e?.message });
+    }
+  };
 
   const jobs = messages.map((msg) =>
     limit(async () => {
@@ -508,7 +520,7 @@ app.post("/apply-campaign/whatsapp", async (req, res) => {
         // wamid: id del mensaje devuelto por Meta, clave para cruzar el
         // estado de entrega que llega después por webhook.
         const wamid = r.data?.messages?.[0]?.id || null;
-        trackRows.push({
+        await trackWa({
           campaignId,
           channel: "whatsapp",
           recipient: String(to),
@@ -535,7 +547,7 @@ app.post("/apply-campaign/whatsapp", async (req, res) => {
           status: err?.response?.status,
           error: typeof errMsg === "string" ? errMsg : JSON.stringify(errMsg),
         });
-        trackRows.push({
+        await trackWa({
           campaignId,
           channel: "whatsapp",
           recipient: String(to),
@@ -553,14 +565,6 @@ app.post("/apply-campaign/whatsapp", async (req, res) => {
   );
 
   await Promise.allSettled(jobs);
-
-  // Persistencia de tracking (best-effort, no bloquea la respuesta si falla).
-  try {
-    await db.upsertCampaign(campaignId, campaignName);
-    await db.insertMessages(trackRows);
-  } catch (e) {
-    logger.error("wa.persist.failed", { error: e?.message });
-  }
 
   logger.info("wa.batch.done", {
     campaignId,
@@ -1064,18 +1068,30 @@ app.post("/webhooks/whatsapp", async (req, res) => {
       for (const change of changes) {
         const statuses = change?.value?.statuses;
         if (!Array.isArray(statuses)) continue;
-        for (const st of statuses) {
+        // En paralelo: un estado que espera reintento no frena a los demás.
+        await Promise.all(statuses.map(async (st) => {
           const wamid = st?.id;
-          if (!wamid) continue;
+          if (!wamid) return;
           const { deliveryStatus, reason, terminal } = mapWaStatus(st);
-          if (!deliveryStatus) continue;
-          await db.updateDeliveryByProviderId("whatsapp", wamid, {
-            deliveryStatus,
-            deliveryReason: reason || null,
-            setDeliveredAt: terminal,
-            providerRaw: { status: st.status, errors: st.errors || null },
-          });
-        }
+          if (!deliveryStatus) return;
+          // Si el estado llega antes de que la fila esté guardada, se
+          // reintenta unos segundos después en vez de perderlo.
+          const { updated, attempts } = await updateWithRetry(() =>
+            db.updateDeliveryByProviderId("whatsapp", wamid, {
+              deliveryStatus,
+              deliveryReason: reason || null,
+              setDeliveredAt: terminal,
+              providerRaw: { status: st.status, errors: st.errors || null },
+            }),
+          );
+          if (!updated && db.isEnabled()) {
+            logger.warn("wa.webhook.message_not_found", {
+              wamid,
+              deliveryStatus,
+              attempts,
+            });
+          }
+        }));
       }
     }
   } catch (err) {
