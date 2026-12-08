@@ -53,11 +53,21 @@ describe("classifyEmail — CORREGIR", () => {
     ["  Pedro@Gmail.com ", "pedro@gmail.com"],
     ["juan@gmail.com.", "juan@gmail.com"],
     ["ventas@agencia.con", "ventas@agencia.com"],
+    ["josé@gmail.com", "jose@gmail.com"],
+    ["María.Peña@hotmail.com", "maria.pena@hotmail.com"],
+    ["agüero@gmail.com", "aguero@gmail.com"],
+    ["juan@gmáil.com", "juan@gmail.com"],
+    ["juan@españa.com", "juan@espana.com"],
+    ["andrés@gmial.com", "andres@gmail.com"],
   ])("%s → %s", (entrada, salida) => {
     const r = classifyEmail(entrada);
     expect(r.status).toBe("CORREGIR");
     expect(r.email).toBe(salida);
     expect(r.reason).not.toBe("");
+  });
+
+  test("el motivo de las tildes es claro", () => {
+    expect(classifyEmail("josé@gmail.com").reason).toBe("Tenía tildes o ñ");
   });
 
   test("no cambia extensiones reales de país de hotmail/yahoo", () => {
@@ -89,8 +99,8 @@ describe("classifyEmail — DESCARTAR", () => {
     ["juan@@gmail.com", "Sintaxis inválida: más de un @"],
     ["juan perez@gmail.com", "Sintaxis inválida: espacios internos"],
     ["juan@gmail", "Sin extensión de dominio"],
-    ["josé@gmail.com", "Caracteres inválidos"],
-    ["juan@españa.com", "Caracteres inválidos"],
+    ["juan¿@gmail.com", "Caracteres inválidos"],
+    ["juan#perez@gmail.com", "Caracteres inválidos"],
     ["juan@gmail,com", "Caracteres inválidos"],
     ["juan..perez@gmail.com", "Sintaxis inválida"],
     ["juan@agencia.c0m", "Extensión inválida"],

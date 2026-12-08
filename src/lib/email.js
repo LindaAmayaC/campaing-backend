@@ -169,6 +169,16 @@ function classifyEmail(raw) {
     motivos.push("Punto sobrante al final");
   }
 
+  // Tildes, diéresis y ñ: los proveedores (Gmail, Hotmail, Outlook, Yahoo)
+  // no las permiten, así que josé@gmail.com no existe; casi seguro es
+  // jose@gmail.com escrito con tilde por costumbre. NFD separa la letra de
+  // su marca (é → e + ´) y se quita la marca.
+  const sinTildes = email.normalize("NFD").replace(/[̀-ͯ]/g, "");
+  if (sinTildes !== email) {
+    email = sinTildes;
+    motivos.push("Tenía tildes o ñ");
+  }
+
   if (/\s/.test(email)) return resultado(original, DESCARTAR, "", "Sintaxis inválida: espacios internos");
   const arrobas = (email.match(/@/g) || []).length;
   if (arrobas === 0) return resultado(original, DESCARTAR, "", "Sintaxis inválida: falta @");
