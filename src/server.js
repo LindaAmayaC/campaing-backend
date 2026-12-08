@@ -110,7 +110,7 @@ app.use("/webhooks/ses", express.text({ type: "*/*", limit: "5mb" }));
 // ===============================
 
 const API_SECRET = process.env.API_SECRET || "";
-const PROTECTED_PREFIXES = ["/apply-campaign/", "/whatsapp/", "/reports/"];
+const PROTECTED_PREFIXES = ["/apply-campaign/", "/whatsapp/", "/reports/", "/validate/"];
 
 function requireApiKey(req, res, next) {
   if (!API_SECRET) return next(); // sin secret configurado → pasa (dev)
