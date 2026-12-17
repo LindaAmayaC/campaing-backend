@@ -57,6 +57,12 @@ const DOMINIOS_FICTICIOS = new Set([
   "asdf.com", "dominio.com", "empresa.com",
 ]);
 
+// Dominios reales que ya no prestan servicio de correo: el DNS todavía
+// anuncia un servidor, pero no responde (rebotes confirmados en SES).
+const DOMINIOS_CERRADOS = new Map([
+  ["une.net.co", "UNE ya no presta servicio de correo"],
+]);
+
 // Usuario (lo de antes del @) de relleno. Se compara contra el usuario
 // COMPLETO sin números ni separadores: "no.tiene123" → "notiene".
 // Así "natalia@" o "clientes.ventas@" NO se descartan.
@@ -113,6 +119,17 @@ function corregirDominio(dominio) {
   const ultima = partes[partes.length - 1];
   if (TLD_TYPOS.has(ultima)) {
     partes[partes.length - 1] = "com";
+    motivo = "Typo en extensión";
+  }
+  // 1b) Lo mismo antes de una extensión de país: neiway.con.co → neiway.com.co
+  const penultima = partes[partes.length - 2];
+  if (
+    partes.length >= 3 &&
+    /^[a-z]{2}$/.test(ultima) &&
+    penultima !== "cm" &&
+    TLD_TYPOS.has(penultima)
+  ) {
+    partes[partes.length - 2] = "com";
     motivo = "Typo en extensión";
   }
 
@@ -209,6 +226,7 @@ function classifyEmail(raw) {
     return resultado(original, DESCARTAR, "", "Dominio temporal");
   }
   if (DOMINIOS_FICTICIOS.has(dominio)) return resultado(original, DESCARTAR, "", "Correo ficticio");
+  if (DOMINIOS_CERRADOS.has(dominio)) return resultado(original, DESCARTAR, "", DOMINIOS_CERRADOS.get(dominio));
   if (esUsuarioFicticio(local)) return resultado(original, DESCARTAR, "", "Correo ficticio");
 
   const final = `${local}@${dominio}`;
@@ -218,13 +236,20 @@ function classifyEmail(raw) {
 
 /**
  * Verificador de DNS: ¿el dominio puede recibir correo?
- * Devuelve true (sí), false (no existe / no recibe) o null (no se pudo
- * saber: timeout, DNS caído…). Ante null NO se descarta (regla de oro).
+ * Devuelve:
+ *   - true: tiene servidor de correo (registro MX).
+ *   - { reason }: no puede recibir correo (motivo para mostrar):
+ *       · el dominio no existe;
+ *       · existe pero no tiene MX (solo página web, p. ej.). La norma
+ *         antigua permite entregar al registro A, pero en la práctica esos
+ *         servidores no reciben correo y rebotan (confirmado en SES);
+ *       · "MX nulo" (RFC 7505): el dominio declara que no recibe correo.
+ *   - null: no se pudo saber (timeout, DNS caído…). Ante null NO se
+ *     descarta (regla de oro).
  * Cachea por dominio durante la vida del proceso.
  */
 function createMxChecker({
   resolveMx = (d) => dns.resolveMx(d),
-  resolve4 = (d) => dns.resolve4(d),
   timeoutMs = 3000,
 } = {}) {
   const cache = new Map();
@@ -238,21 +263,21 @@ function createMxChecker({
   };
 
   async function consultar(dominio) {
+    let mx;
     try {
-      const mx = await conTimeout(resolveMx(dominio));
-      return Array.isArray(mx) && mx.length > 0;
+      mx = await conTimeout(resolveMx(dominio));
     } catch (e) {
-      if (e.code === "ENOTFOUND") return false;
-      if (e.code !== "ENODATA") return null;
-    }
-    // Sin MX: por estándar se acepta el registro A como destino.
-    try {
-      const a = await conTimeout(resolve4(dominio));
-      return Array.isArray(a) && a.length > 0;
-    } catch (e) {
-      if (e.code === "ENOTFOUND" || e.code === "ENODATA") return false;
+      if (e.code === "ENOTFOUND") return { reason: "El dominio no existe" };
+      if (e.code === "ENODATA") return { reason: "El dominio no tiene correo" };
       return null;
     }
+    if (!Array.isArray(mx) || mx.length === 0) return { reason: "El dominio no tiene correo" };
+    const reales = mx.filter((r) => {
+      const host = String(r?.exchange || "").trim();
+      return host && host !== ".";
+    });
+    if (!reales.length) return { reason: "El dominio no recibe correo" };
+    return true;
   }
 
   return function checkDomain(dominio) {
@@ -280,8 +305,11 @@ async function filterRecipients(recipients, { checkDomain } = {}) {
     );
     for (const item of clasificados) {
       if (item.c.status === DESCARTAR) continue;
-      if (existe.get(item.c.email.split("@")[1]) === false) {
-        item.c = resultado(item.c.original, DESCARTAR, "", "Dominio no recibe correo");
+      const r = existe.get(item.c.email.split("@")[1]);
+      // false se mantiene por compatibilidad; { reason } trae el motivo.
+      if (r === false || (r && typeof r === "object")) {
+        const motivo = (r && r.reason) || "Dominio no recibe correo";
+        item.c = resultado(item.c.original, DESCARTAR, "", motivo);
       }
     }
   }

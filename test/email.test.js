@@ -53,6 +53,8 @@ describe("classifyEmail — CORREGIR", () => {
     ["  Pedro@Gmail.com ", "pedro@gmail.com"],
     ["juan@gmail.com.", "juan@gmail.com"],
     ["ventas@agencia.con", "ventas@agencia.com"],
+    ["gerencia@neiway.con.co", "gerencia@neiway.com.co"],
+    ["ventas@empresa.comm.mx", "ventas@empresa.com.mx"],
     ["josé@gmail.com", "jose@gmail.com"],
     ["María.Peña@hotmail.com", "maria.pena@hotmail.com"],
     ["agüero@gmail.com", "aguero@gmail.com"],
@@ -94,6 +96,7 @@ describe("classifyEmail — DESCARTAR", () => {
     ["xxxx@hotmail.com", "Correo ficticio"],
     ["juan@notiene.com", "Correo ficticio"],
     ["juan@yopmail.com", "Dominio temporal"],
+    ["pedro@une.net.co", "UNE ya no presta servicio de correo"],
     ["juan@guerrillamail.info", "Dominio temporal"],
     ["juangmail.com", "Sintaxis inválida: falta @"],
     ["juan@@gmail.com", "Sintaxis inválida: más de un @"],
@@ -120,17 +123,23 @@ describe("createMxChecker", () => {
     expect(await check("gmail.com")).toBe(true);
   });
 
-  test("false si el dominio no existe", async () => {
+  test("dominio que no existe → motivo", async () => {
     const check = createMxChecker({ resolveMx: async () => { throw err("ENOTFOUND"); } });
-    expect(await check("hxtmial.com")).toBe(false);
+    expect(await check("hxtmial.com")).toEqual({ reason: "El dominio no existe" });
   });
 
-  test("sin MX pero con registro A → true", async () => {
-    const check = createMxChecker({
-      resolveMx: async () => { throw err("ENODATA"); },
-      resolve4: async () => ["1.2.3.4"],
-    });
-    expect(await check("empresa.co")).toBe(true);
+  test("sin MX (solo página web) → no tiene correo", async () => {
+    const sinMx = createMxChecker({ resolveMx: async () => { throw err("ENODATA"); } });
+    expect(await sinMx("vacacionate.com")).toEqual({ reason: "El dominio no tiene correo" });
+    const vacio = createMxChecker({ resolveMx: async () => [] });
+    expect(await vacio("x.com")).toEqual({ reason: "El dominio no tiene correo" });
+  });
+
+  test("MX nulo (RFC 7505) → no recibe correo", async () => {
+    const nulo = createMxChecker({ resolveMx: async () => [{ exchange: "", priority: 0 }] });
+    expect(await nulo("comertex.com")).toEqual({ reason: "El dominio no recibe correo" });
+    const punto = createMxChecker({ resolveMx: async () => [{ exchange: ".", priority: 0 }] });
+    expect(await punto("y.com")).toEqual({ reason: "El dominio no recibe correo" });
   });
 
   test("null (no descarta) si el DNS falla o tarda", async () => {
@@ -177,8 +186,28 @@ describe("filterRecipients", () => {
     );
   });
 
+  test("con DNS: usa el motivo que da el verificador", async () => {
+    const checkDomain = async (d) =>
+      d === "hxtmial.com" ? { reason: "El dominio no tiene correo" } : true;
+    const r = await filterRecipients(lista, { checkDomain });
+    expect(r.discarded.find((x) => x.original === "ana@hxtmial.com").reason).toBe(
+      "El dominio no tiene correo",
+    );
+  });
+
   test("si el DNS no responde (null) no descarta", async () => {
     const r = await filterRecipients(lista, { checkDomain: async () => null });
     expect(r.summary.discarded).toBe(1);
   });
+});
+
+describe("classifyEmail — no toca extensiones de país reales", () => {
+  test.each(["ana@empresa.com.co", "ana@universidad.edu.co", "ana@alcaldia.gov.co", "ana@sitio.co.uk"])(
+    "%s queda igual",
+    (e) => {
+      const r = classifyEmail(e);
+      expect(r.status).toBe("VALIDO");
+      expect(r.email).toBe(e);
+    },
+  );
 });
