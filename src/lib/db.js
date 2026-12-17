@@ -90,6 +90,8 @@ async function init() {
       ON messages (channel, provider_message_id);
     CREATE INDEX IF NOT EXISTS idx_messages_campaign
       ON messages (campaign_id);
+    CREATE INDEX IF NOT EXISTS idx_messages_sent_at
+      ON messages (sent_at);
     CREATE INDEX IF NOT EXISTS idx_messages_delivery
       ON messages (channel, delivery_status);
   `;

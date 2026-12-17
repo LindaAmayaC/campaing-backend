@@ -12,6 +12,7 @@ const metrics = require("./lib/metrics");
 const { sendOneEmail } = require("./lib/ses");
 const { createMxChecker, filterRecipients } = require("./lib/email");
 const { updateWithRetry } = require("./lib/deliveryRetry");
+const { findRecentRecipients } = require("./lib/recentRecipients");
 const db = require("./lib/db");
 const { startSmsPoller } = require("./lib/smsPoller");
 
@@ -987,6 +988,27 @@ app.get("/reports/campaigns/messages", async (req, res) => {
     return res.json({ ok: true, dbEnabled: true, count: rows.length, messages: rows });
   } catch (err) {
     logger.error("reports.messages.failed", { error: err?.message });
+    return res.status(500).json({ ok: false, error: err?.message });
+  }
+});
+
+// POST /reports/recent-recipients
+//   Body: { from: "YYYY-MM-DD", to: "YYYY-MM-DD", phones: [...], emails: [...] }
+//   Devuelve cuáles de esos teléfonos/correos ya recibieron una campaña
+//   (cualquier canal, envío aceptado) entre esas fechas, ambas incluidas,
+//   en hora de Colombia. Lo usa el filtro "no saturar" del paso 2.
+app.post("/reports/recent-recipients", async (req, res) => {
+  if (!db.isEnabled()) {
+    return res.status(503).json({ ok: false, error: "Base de datos no disponible." });
+  }
+  try {
+    const r = await findRecentRecipients(req.body || {}, (sql, params) =>
+      db.query(sql, params).then((r) => r.rows),
+    );
+    if (!r.ok) return res.status(r.status || 400).json({ ok: false, error: r.error });
+    return res.json(r);
+  } catch (err) {
+    logger.error("reports.recent_recipients.failed", { error: err?.message });
     return res.status(500).json({ ok: false, error: err?.message });
   }
 });
