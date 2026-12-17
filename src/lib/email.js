@@ -293,7 +293,7 @@ function createMxChecker({
  *   - corrected / discarded: detalle para mostrar o descargar.
  * Si se pasa checkDomain, los dominios que no reciben correo se descartan.
  */
-async function filterRecipients(recipients, { checkDomain } = {}) {
+async function filterRecipients(recipients, { checkDomain, checkBounced } = {}) {
   const clasificados = recipients.map((r) => ({ r, c: classifyEmail(r.email) }));
 
   if (checkDomain) {
@@ -311,6 +311,29 @@ async function filterRecipients(recipients, { checkDomain } = {}) {
         const motivo = (r && r.reason) || "Dominio no recibe correo";
         item.c = resultado(item.c.original, DESCARTAR, "", motivo);
       }
+    }
+  }
+
+  // Correos que ya rebotaron o se quejaron en envíos anteriores. Se mira el
+  // correo final (corregido) y el original, por si rebotó con cualquiera.
+  if (checkBounced) {
+    const vivos = clasificados.filter(({ c }) => c.status !== DESCARTAR);
+    const consulta = new Set();
+    for (const { c } of vivos) {
+      consulta.add(c.email);
+      consulta.add(String(c.original || "").trim().toLowerCase());
+    }
+    let rebotados = new Map();
+    try {
+      rebotados = (await checkBounced([...consulta])) || new Map();
+    } catch (_) {
+      rebotados = new Map(); // nunca bloquear el envío por esto
+    }
+    for (const item of vivos) {
+      const motivo =
+        rebotados.get(item.c.email) ||
+        rebotados.get(String(item.c.original || "").trim().toLowerCase());
+      if (motivo) item.c = resultado(item.c.original, DESCARTAR, "", motivo);
     }
   }
 

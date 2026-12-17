@@ -9,7 +9,8 @@ const pLimit = require("p-limit").default;
 
 const logger = require("./lib/logger");
 const metrics = require("./lib/metrics");
-const { sendOneEmail } = require("./lib/ses");
+const { sendOneEmail, getSesClient } = require("./lib/ses");
+const { createBounceChecker, sesSuppressionLister } = require("./lib/bounces");
 const { createMxChecker, filterRecipients } = require("./lib/email");
 const { updateWithRetry } = require("./lib/deliveryRetry");
 const { findRecentRecipients } = require("./lib/recentRecipients");
@@ -665,6 +666,18 @@ function normalizeRecipients(recipientsRaw, destinosRaw) {
 // Se puede apagar con EMAIL_MX_CHECK=false.
 const checkEmailDomain =
   process.env.EMAIL_MX_CHECK === "false" ? null : createMxChecker();
+// No reenviar a correos que ya rebotaron / se quejaron (DB + supresión SES).
+const checkEmailBounced =
+  process.env.EMAIL_BOUNCE_CHECK === "false"
+    ? null
+    : createBounceChecker({
+        query: db.isEnabled()
+          ? (sql, params) => db.query(sql, params).then((r) => r.rows)
+          : null,
+        listSuppressed: process.env.AWS_ACCESS_KEY_ID
+          ? sesSuppressionLister(getSesClient)
+          : null,
+      });
 
 // POST /validate/emails
 // Vista previa para el frontend (paso 3): clasifica sin enviar nada.
@@ -676,7 +689,10 @@ app.post("/validate/emails", async (req, res) => {
       .status(400)
       .json({ ok: false, error: "Debes mandar 'recipients' o 'emails'." });
   }
-  const v = await filterRecipients(recipients, { checkDomain: checkEmailDomain });
+  const v = await filterRecipients(recipients, {
+    checkDomain: checkEmailDomain,
+    checkBounced: checkEmailBounced,
+  });
   res.json({
     ok: true,
     summary: v.summary,
@@ -743,6 +759,7 @@ app.post("/apply-campaign/email", async (req, res) => {
   // ficticios, rotos, temporales o de dominios que no reciben correo.
   const validation = await filterRecipients(entrantes, {
     checkDomain: checkEmailDomain,
+    checkBounced: checkEmailBounced,
   });
   const recipients = validation.keep;
   logger.info("email.validation", { campaignId, ...validation.summary });
@@ -1231,7 +1248,12 @@ app.post("/webhooks/ses", async (req, res) => {
         deliveryStatus,
         deliveryReason: reason,
         setDeliveredAt: terminal,
-        providerRaw: { eventType: msg?.eventType || msg?.notificationType },
+        // bounceType (Permanent/Transient) decide si se vuelve a enviar.
+        providerRaw: {
+          eventType: msg?.eventType || msg?.notificationType,
+          bounceType: msg?.bounce?.bounceType || null,
+          bounceSubType: msg?.bounce?.bounceSubType || null,
+        },
       }),
     );
     if (!updated && db.isEnabled()) {
